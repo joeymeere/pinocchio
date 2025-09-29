@@ -47,7 +47,7 @@ pub enum BorrowState {
 /// by [`Account::data_len`].
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Account {
+pub struct Account {
     /// Borrow state for lamports and account data.
     ///
     /// This reuses the memory reserved for the duplicate flag in the
@@ -600,6 +600,19 @@ impl AccountInfo {
         Ok(())
     }
 
+    /// Returns the inner `Account` pointer.
+    ///
+    /// # Important
+    ///
+    /// Obtaining the raw pointer itself is safe, but de-referencing it requires
+    /// the caller to uphold Rust's aliasing rules. It is undefined behavior to de-reference
+    /// the pointer or write through it while any safe reference (e.g., from any of `borrow_data`
+    /// or `borrow_mut_data` methods) to the same data is still alive.
+    #[inline(always)]
+    pub fn raw(&self) -> *mut Account {
+        self.raw
+    }
+
     /// Constructs a new `AccountInfo` from a raw pointer to an `Account`.
     ///
     /// This method is primarily useful for custom entrypoint abstractions that parse raw input
@@ -610,7 +623,6 @@ impl AccountInfo {
     /// This method performs surface-level checks to ensure validity of the input pointer. However,
     /// it makes the assumption that validity beyond the scope of this method is guaranteed.
     #[inline(always)]
-    #[allow(private_interfaces)]
     pub fn from_raw(raw: *mut Account) -> Result<Self, ProgramError> {
         if !Account::is_valid(raw) {
             return Err(ProgramError::InvalidAccountData);
