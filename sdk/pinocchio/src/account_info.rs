@@ -112,6 +112,34 @@ pub(crate) struct Account {
     pub(crate) data_len: u64,
 }
 
+impl Account {
+    /// Performs surface-level validation that a given pointer is backed
+    /// by a valid `Account`.
+    ///
+    /// # Important
+    ///
+    /// This method cannot 100% ensure validity of `Pubkey`s, as any
+    /// 32-byte pattern is technically a valid `Pubkey`.
+    pub(crate) fn is_valid(ptr: *const Account) -> bool {
+        if ptr.is_null() || !ptr.is_aligned() {
+            return false;
+        }
+
+        // SAFETY: we checked above that the ptr is non-null and aligned
+        let account = unsafe { &*ptr };
+        if account.is_signer > 1 || account.is_writable > 1 || account.executable > 1 {
+            return false;
+        }
+
+        // account length is always `< i32::MAX`, so length must fit in an i32
+        if account.data_len > i32::MAX as u64 {
+            return false;
+        }
+
+        true
+    }
+}
+
 /// Wrapper struct for an `Account`.
 ///
 /// This struct provides safe access to the data in an `Account`. It is
@@ -572,6 +600,50 @@ impl AccountInfo {
         Ok(())
     }
 
+    /// Constructs a new `AccountInfo` from a raw pointer to an `Account`.
+    ///
+    /// This method is primarily useful for custom entrypoint abstractions that parse raw input
+    /// received from the VM.
+    ///
+    /// # Important
+    ///
+    /// This method performs surface-level checks to ensure validity of the input pointer. However,
+    /// it makes the assumption that validity beyond the scope of this method is guaranteed.
+    #[inline(always)]
+    #[allow(private_interfaces)]
+    pub fn from_raw(raw: *mut Account) -> Result<Self, ProgramError> {
+        if !Account::is_valid(raw) {
+            return Err(ProgramError::InvalidAccountData);
+        }
+
+        Ok(unsafe { Self::from_raw_unchecked(raw) })
+    }
+
+    /// Create a new `AccountInfo` directly from a raw pointer to an `Account` with no safety checks.
+    ///
+    /// # Safety
+    ///
+    /// This method is unsafe because it makes no assumptions about the validity of the provided
+    /// pointer and whether it upholds the invariants of `Account` and/or `AccountInfo`.
+    ///
+    /// The caller must guarantee that:
+    ///
+    /// - Pointer is within an accessible memory region
+    /// - Memory layout is valid:
+    ///     - Backing region large enough to contain `Account` +
+    ///       account data (specified by `Account::data_len`)
+    ///     - Account data immediately follows `Account` in memory
+    /// - Backing memory remains valid for the lifetime of `AccountInfo` and any
+    ///   references derived from it
+    ///
+    /// If any of these invariants are violated, then any use of the resulting `AccountInfo`
+    /// is likely to result in undefined behavior.
+    #[inline(always)]
+    #[allow(private_interfaces)]
+    pub unsafe fn from_raw_unchecked(raw: *mut Account) -> Self {
+        Self { raw }
+    }
+
     /// Zero out the the account's data length, lamports and owner fields, effectively
     /// closing the account.
     ///
@@ -849,7 +921,7 @@ impl<T: ?Sized> Drop for RefMut<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use core::mem::{size_of, MaybeUninit};
+    use core::mem::{align_of, size_of, MaybeUninit};
 
     use crate::entrypoint::NON_DUP_MARKER as NOT_BORROWED;
 
@@ -1195,5 +1267,171 @@ mod tests {
 
         let data = account.try_borrow_data().unwrap();
         assert_eq!(data.len(), 500);
+    }
+
+    #[test]
+    fn test_validity_check() {
+        let valid = Account {
+            borrow_state: NOT_BORROWED,
+            is_signer: 1,
+            is_writable: 0,
+            executable: 1,
+            resize_delta: 0,
+            key: Pubkey::default(),
+            owner: Pubkey::default(),
+            lamports: 1000,
+            data_len: 100,
+        };
+
+        assert!(Account::is_valid(&valid));
+
+        // account flags invalid -- a boolean can't be 255!!!
+        let invalid_signer = Account {
+            is_signer: 2,
+            ..valid
+        };
+        assert!(!Account::is_valid(&invalid_signer));
+
+        let invalid_writable = Account {
+            is_writable: 255,
+            ..valid
+        };
+        assert!(!Account::is_valid(&invalid_writable));
+
+        let invalid_executable = Account {
+            executable: 100,
+            ..valid
+        };
+        assert!(!Account::is_valid(&invalid_executable));
+
+        // data_len is invalid -- > i32::MAX
+        let invalid_data_len = Account {
+            data_len: (i32::MAX as u64) + 1,
+            ..valid
+        };
+        assert!(!Account::is_valid(&invalid_data_len));
+
+        // data_len is valid -- i32::MAX
+        let max_valid_data_len = Account {
+            data_len: i32::MAX as u64,
+            ..valid
+        };
+        assert!(Account::is_valid(&max_valid_data_len));
+    }
+
+    #[test]
+    fn test_misalignment_check() {
+        const ACCOUNT_ALIGN: usize = align_of::<Account>();
+        const ACCOUNT_SIZE: usize = size_of::<Account>();
+
+        // size needs to be enough for `Account` + extra for alignment manipulation
+        let mut buffer = [0u8; ACCOUNT_SIZE + 64];
+        let buffer_start = buffer.as_mut_ptr() as usize;
+        let aligned_offset = (buffer_start + ACCOUNT_ALIGN - 1) & !(ACCOUNT_ALIGN - 1);
+        let aligned_ptr = aligned_offset as *mut u8;
+
+        let valid = Account {
+            borrow_state: NOT_BORROWED,
+            is_signer: 1,
+            is_writable: 0,
+            executable: 0,
+            resize_delta: 0,
+            key: Pubkey::default(),
+            owner: Pubkey::default(),
+            lamports: 1000,
+            data_len: 100,
+        };
+
+        unsafe {
+            core::ptr::write(aligned_ptr as *mut Account, valid);
+        }
+
+        // aligned ptr should be valid
+        let aligned_account_ptr = aligned_ptr as *mut Account;
+        assert!(
+            aligned_account_ptr.is_aligned(),
+            "Expected pointer to be aligned"
+        );
+
+        let aligned_result = AccountInfo::from_raw(aligned_account_ptr);
+        assert!(aligned_result.is_ok(), "Expected pointer to be valid");
+
+        // offset by 1..8
+        for offset in 1..ACCOUNT_ALIGN {
+            let misaligned_ptr = unsafe { aligned_ptr.add(offset) as *mut Account };
+
+            // ptr should be misaligned?
+            if !misaligned_ptr.is_aligned() {
+                // should be rejected
+                let misaligned_result = AccountInfo::from_raw(misaligned_ptr);
+
+                assert!(
+                    misaligned_result.is_err(),
+                    "Pointer (offset {}) is misaligned and should be rejected",
+                    offset
+                );
+
+                // fails with the expected error?
+                assert_eq!(
+                    misaligned_result.unwrap_err(),
+                    ProgramError::InvalidAccountData,
+                    "Expected `InvalidAccountData` for misalignment"
+                );
+            }
+        }
+
+        // egregiously misaligned ptr
+        if ACCOUNT_ALIGN > 1 {
+            let definitely_misaligned = ((buffer_start | 1) + (ACCOUNT_ALIGN - 1)) as *mut Account;
+
+            if !definitely_misaligned.is_aligned() {
+                let result = AccountInfo::from_raw(definitely_misaligned);
+                assert!(
+                    result.is_err(),
+                    "Egregious misalignment should not be tolerated!"
+                );
+            }
+        }
+
+        // drop the account
+        unsafe {
+            core::ptr::drop_in_place(aligned_ptr as *mut Account);
+        }
+    }
+
+    #[test]
+    fn test_from_raw() {
+        let mut valid = Account {
+            borrow_state: NOT_BORROWED,
+            is_signer: 1,
+            is_writable: 1,
+            executable: 0,
+            resize_delta: 0,
+            key: Pubkey::default(),
+            owner: Pubkey::default(),
+            lamports: 1000,
+            data_len: 100,
+        };
+
+        let account_info = AccountInfo::from_raw(&mut valid as *mut Account);
+        assert!(account_info.is_ok());
+
+        // null ptr
+        let null_result = AccountInfo::from_raw(core::ptr::null_mut());
+        assert!(null_result.is_err());
+
+        // invalid account flags -- a boolean can't be 2
+        let mut invalid_bool_account = valid;
+        invalid_bool_account.is_signer = 2;
+
+        let invalid_bool_result = AccountInfo::from_raw(&mut invalid_bool_account as *mut Account);
+        assert!(invalid_bool_result.is_err());
+
+        // data_len is invalid -- len > i32::MAX
+        let mut invalid_len_account = valid;
+        invalid_len_account.data_len = (i32::MAX as u64) + 1;
+
+        let invalid_len_result = AccountInfo::from_raw(&mut invalid_len_account as *mut Account);
+        assert!(invalid_len_result.is_err());
     }
 }
